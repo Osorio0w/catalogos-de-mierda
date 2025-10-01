@@ -1,0 +1,225 @@
+"""
+leer_catalogo_viejo.py
+Versión 1.3 — Basada en 1.2
+Mejoras:
+- Extrae descripción (texto debajo del código).
+- Une líneas de descripción con saltos de línea.
+- Excluye UND:, BULTO:, UND.VENTA:, @insumosparatodo y decorativos.
+NO se tocó la lógica de detección de códigos.
+"""
+
+import pdfplumber
+import pandas as pd
+import re
+from statistics import mean
+
+# --------------------------
+# CONFIG
+# --------------------------
+PDF_FILE = "catalogo_viejo_prueba.pdf"  # cámbialo si quieres
+OUTPUT_EXCEL = "catalogo_nuevo_prueba.xlsx"
+COLUMNS_EXPECTED = 3  # normalmente 3 columnas
+CODE_REGEX = re.compile(r'^[A-Z]{1,4}-[A-Z0-9]{2,8}$')
+
+# --------------------------
+# UTIL: KMEANS 1D
+# --------------------------
+def kmeans_1d(points, k, max_iter=100):
+    if not points:
+        return [], []
+    pts = sorted(points)
+    if k >= len(pts):
+        centers = pts[:]
+        labels = [i if i < len(pts) else len(pts)-1 for i in range(len(pts))]
+        while len(centers) < k:
+            centers.append(centers[-1])
+        return centers, labels
+
+    centers = []
+    for i in range(k):
+        q = i / (k - 1) if k > 1 else 0.5
+        idx = int(q * (len(pts) - 1))
+        centers.append(pts[idx])
+
+    for _ in range(max_iter):
+        clusters = [[] for _ in range(k)]
+        labels = []
+        for p in pts:
+            distances = [abs(p - c) for c in centers]
+            idx = distances.index(min(distances))
+            clusters[idx].append(p)
+            labels.append(idx)
+        new_centers = []
+        for cl in clusters:
+            if cl:
+                new_centers.append(mean(cl))
+            else:
+                new_centers.append(centers[len(new_centers)])
+        if all(abs(new_centers[i] - centers[i]) < 1e-3 for i in range(k)):
+            centers = new_centers
+            break
+        centers = new_centers
+    final_labels = []
+    for p in points:
+        distances = [abs(p - c) for c in centers]
+        final_labels.append(distances.index(min(distances)))
+    return centers, final_labels
+
+# --------------------------
+# PARSER DE CELDA
+# --------------------------
+def parse_cell_text(text):
+    if not text:
+        return {}
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    code = None
+    desc_lines = []
+
+    # Patrones prohibidos
+    banned_patterns = ["UND:", "BULTO:", "UND.VENTA", "@INSUMOSPARATODO"]
+    blacklist = {"CATALOGO", "ESCOLAR", "NUESTRA", "LINEA", "PRODUCTOS", "DISPONIBLES"}
+
+    # Encontrar línea del código
+    code_line_idx = None
+    for idx, line in enumerate(lines):
+        tokens = [t.strip() for t in re.split(r'\s+', line) if t.strip()]
+        for t in tokens:
+            cleaned = re.sub(r'[^A-Z0-9\-]', '', t.upper())
+            if CODE_REGEX.match(cleaned):
+                code = cleaned
+                code_line_idx = idx
+                break
+        if code_line_idx is not None:
+            break
+
+    # Recoger posibles descripciones debajo del código
+    for idx, line in enumerate(lines):
+        if idx == code_line_idx:
+            continue  # saltar código
+
+        upper_line = line.upper()
+        if any(p in upper_line for p in banned_patterns):
+            continue
+        if set(re.split(r'\W+', upper_line)) & blacklist:
+            continue
+
+        if code_line_idx is not None and idx > code_line_idx:
+            desc_lines.append(line)
+
+    descripcion = " ".join(desc_lines).strip() if desc_lines else ""
+    return {
+        "codigo": code,
+        "descripcion": descripcion
+    }
+
+# --------------------------
+# FUNCIÓN PRINCIPAL
+# --------------------------
+def procesar_pdf_por_celdas(pdf_path):
+    resultados = []
+    with pdfplumber.open(pdf_path) as pdf:
+        total_pages = len(pdf.pages)
+        for page_idx, page in enumerate(pdf.pages):
+            print(f"\n--- Página {page_idx + 1}/{total_pages} ---")
+            width = page.width
+            height = page.height
+
+            words = page.extract_words()
+            code_items = []
+            for w in words:
+                text = w.get("text", "").strip()
+                if not text:
+                    continue
+                for token in re.split(r'\s+', text):
+                    cleaned = re.sub(r'[^A-Z0-9\-]', '', token.upper())
+                    if CODE_REGEX.match(cleaned):
+                        cx = (float(w["x0"]) + float(w["x1"])) / 2.0
+                        cy = (float(w["top"]) + float(w["bottom"])) / 2.0
+                        code_items.append({"token": cleaned, "cx": cx, "cy": cy})
+                        break
+
+            if not code_items:
+                print("⚠️ No se detectaron códigos en esta página. Saltando página.")
+                continue
+
+            # Forzar número de filas
+            total_codes = len(code_items)
+            if page_idx == 0:
+                n_rows = 3
+            elif page_idx == total_pages - 1:
+                n_rows = max(1, -(-total_codes // COLUMNS_EXPECTED))
+            else:
+                n_rows = 4
+
+            x_points = [c["cx"] for c in code_items]
+            col_centers, _ = kmeans_1d(x_points, COLUMNS_EXPECTED)
+            col_centers_sorted = sorted(col_centers)
+
+            y_points = [c["cy"] for c in code_items]
+            n_rows = min(n_rows, max(1, len(y_points)))
+            row_centers, _ = kmeans_1d(y_points, n_rows)
+            row_centers_sorted = sorted(row_centers)
+
+            col_boundaries = [0.0]
+            for i in range(len(col_centers_sorted) - 1):
+                col_boundaries.append((col_centers_sorted[i] + col_centers_sorted[i+1]) / 2.0)
+            col_boundaries.append(width)
+
+            row_boundaries = [0.0]
+            for i in range(len(row_centers_sorted) - 1):
+                row_boundaries.append((row_centers_sorted[i] + row_centers_sorted[i+1]) / 2.0)
+            row_boundaries.append(height)
+
+            page_x0, page_top, page_x1, page_bottom = page.bbox
+
+            for col_idx in range(len(col_centers_sorted)):
+                x0 = col_boundaries[col_idx]
+                x1 = col_boundaries[col_idx + 1]
+                for row_idx in range(len(row_centers_sorted)):
+                    top = row_boundaries[row_idx]
+                    bottom = row_boundaries[row_idx + 1]
+
+                    x0c = max(x0, page_x0)
+                    x1c = min(x1, page_x1)
+                    topc = max(top, page_top)
+                    bottomc = min(bottom, page_bottom)
+
+                    if (x1c - x0c) < 10 or (bottomc - topc) < 10:
+                        continue
+
+                    bbox = (x0c, topc, x1c, bottomc)
+                    cropped = page.within_bbox(bbox)
+                    texto = cropped.extract_text() or ""
+
+                    parsed = parse_cell_text(texto)
+                    if not parsed.get("codigo"):
+                        for tok in re.split(r'\s+', texto):
+                            cleaned_tok = re.sub(r'[^A-Z0-9\-]', '', tok.upper())
+                            if CODE_REGEX.match(cleaned_tok):
+                                parsed["codigo"] = cleaned_tok
+                                break
+
+                    if parsed.get("codigo") or parsed.get("descripcion"):
+                        parsed["_page"] = page_idx + 1
+                        parsed["_col"] = col_idx + 1
+                        parsed["_row"] = row_idx + 1
+                        resultados.append(parsed)
+
+            print(f"Detectados códigos en página: {len(code_items)} → celdas acumuladas: {len(resultados)}")
+
+    df = pd.DataFrame(resultados)
+    cols = ["codigo", "descripcion", "_page", "_col", "_row"]
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    df = df[cols]
+    df.to_excel(OUTPUT_EXCEL, index=False)
+    print(f"\n✅ Exportado a {OUTPUT_EXCEL} — filas: {len(df)}")
+    return df
+
+# --------------------------
+# RUN
+# --------------------------
+if __name__ == "__main__":
+    df = procesar_pdf_por_celdas(PDF_FILE)
+    print(df.head(20))
